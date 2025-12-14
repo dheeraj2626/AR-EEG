@@ -1,7 +1,9 @@
 from fastapi import FastAPI, HTTPException
+from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 import numpy as np
 import torch
+import os
 
 from backend.models.unet1d import UNet1D
 
@@ -14,6 +16,17 @@ app = FastAPI(
     version="2.0"
 )
 
+# -----------------------------
+# CORS (REQUIRED)
+# -----------------------------
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],  # restrict later
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
 DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
 
 # -----------------------------
@@ -22,20 +35,27 @@ DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
 CHANNELS = 19
 SAMPLES = 1000
 
-model = UNet1D(CHANNELS).to(DEVICE)
-model.load_state_dict(
-    torch.load(
-        "backend/checkpoints/unet_eeg_denoiser_v2.pt",
-        map_location=DEVICE
-    )
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+MODEL_PATH = os.path.join(
+    BASE_DIR, "checkpoints", "unet_eeg_denoiser_v2.pt"
 )
+
+model = UNet1D(CHANNELS).to(DEVICE)
+
+try:
+    model.load_state_dict(
+        torch.load(MODEL_PATH, map_location=DEVICE)
+    )
+except Exception as e:
+    raise RuntimeError(f"Model loading failed: {e}")
+
 model.eval()
 
 # -----------------------------
 # Schemas
 # -----------------------------
 class EEGRequest(BaseModel):
-    windows: list  # (N, 19, 1000)
+    windows: list  # (B, 19, 1000)
 
 class EEGResponse(BaseModel):
     denoised_windows: list
@@ -59,30 +79,31 @@ def pad_or_crop(x, target_len=1000):
 def root():
     return {
         "message": "AI-EEG v2 backend running",
-        "model": "Artifact-aware UNet",
-        "channels": 19
+        "model": "Artifact-aware UNet (residual)",
+        "channels": CHANNELS
     }
 
 @app.post("/denoise", response_model=EEGResponse)
-def denoise_eeg(req: EEGRequest):
+def denoise(req: EEGRequest):
     try:
         windows = np.array(req.windows, dtype=np.float32)
 
-        if windows.ndim != 3:
-            raise ValueError("Input must be 3D (N, C, T)")
-        if windows.shape[1] != CHANNELS:
-            raise ValueError("Expected 19 EEG channels")
+        if windows.ndim != 3 or windows.shape[1] != CHANNELS:
+            raise ValueError(
+                f"Invalid EEG shape {windows.shape}, expected (B, 19, T)"
+            )
 
         windows = pad_or_crop(windows, SAMPLES)
 
         x = torch.tensor(windows, device=DEVICE)
 
         with torch.no_grad():
-            y = model(x)
+            artifact = model(x)     # model predicts artifact
+            clean = x - artifact    # residual denoising
 
-        y = y.cpu().numpy()
-
-        return {"denoised_windows": y.tolist()}
+        return {
+            "denoised_windows": clean.cpu().numpy().tolist()
+        }
 
     except Exception as e:
         raise HTTPException(status_code=400, detail=str(e))
